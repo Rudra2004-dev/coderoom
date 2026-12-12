@@ -3,12 +3,18 @@
   "version": "1.0.0",
   "description": "",
   "main": "index.js",
-  "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1",
-    "dev": "tsx watch src/index.ts",
-    "seed": "tsx prisma/seed.ts",
-    "test:security": "tsx tests/security.ts"
-  },
+  
+"scripts": {
+  "test": "echo \"Error: no test specified\" && exit 1",
+  "dev": "tsx watch src/index.ts",
+  "build": "prisma generate && tsc",
+  "start": "node dist/src/index.js",
+  "typecheck": "tsc --noEmit",
+  "db:migrate": "prisma migrate deploy",
+  "seed": "tsx prisma/seed.ts",
+  "test:security": "tsx tests/security.ts"
+},
+
   "keywords": [],
   "author": "",
   "license": "ISC",
