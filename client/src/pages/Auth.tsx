@@ -52,22 +52,56 @@ export default function Auth() {
     setError("");
   }
 
-  async function submit(e: React.FormEvent) {
-    e.preventDefault();
-    setError("");
-    setLoading(true);
-    try {
-      const body = mode === "login" ? { email: form.email, password: form.password } : form;
-      const data = await api(`/auth/${mode}`, { method: "POST", body: JSON.stringify(body) });
-      localStorage.setItem("token", data.token);
-      localStorage.setItem("user", JSON.stringify(data.user));
-      navigate("/");
-    } catch (err) {
-      setError((err as Error).message);
-    } finally {
-      setLoading(false);
+  
+
+async function submit(e: React.FormEvent) {
+  e.preventDefault();
+  setError("");
+  setLoading(true);
+
+  try {
+    const body =
+      mode === "login"
+        ? {
+            email: form.email,
+            password: form.password,
+          }
+        : {
+            name: form.name,
+            email: form.email,
+            password: form.password,
+            role: form.role,
+          };
+
+    const data = await api(`/auth/${mode}`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+
+    // Check whether the account matches the selected login role
+    if (
+      mode === "login" &&
+      (roleParam === "interviewer" ||
+        roleParam === "candidate") &&
+      data.user.role !== roleParam
+    ) {
+      setError(
+        `This account is registered as a ${data.user.role}. ` +
+        "Please use the correct login option."
+      );
+      return;
     }
+
+    localStorage.setItem("token", data.token);
+    localStorage.setItem("user", JSON.stringify(data.user));
+
+    navigate("/");
+  } catch (err) {
+    setError((err as Error).message);
+  } finally {
+    setLoading(false);
   }
+}
 
   const isLogin = mode === "login";
 
@@ -93,16 +127,26 @@ export default function Auth() {
           onSubmit={submit}
           className="lt-card flex w-full max-w-md flex-col gap-[clamp(0.5rem,1.5vh,0.9rem)] p-[clamp(1.25rem,3.5vh,2.5rem)]"
         >
-          <div className="text-center">
-            <h1 className="text-[clamp(1.5rem,4vh,1.875rem)] font-bold text-slate-900">
-              {isLogin ? "Log in to CodeRoom" : "Create your account"}
-            </h1>
-            {roleParam && (
-              <p className="mt-1 text-sm text-indigo-600">
-                Continuing as {roleParam === "interviewer" ? "an interviewer" : "a candidate"}
-              </p>
-            )}
-          </div>
+          
+<div className="text-center">
+  <h1 className="text-[clamp(1.5rem,4vh,1.875rem)] font-bold text-slate-900">
+    {isLogin ? "Log in to CodeRoom" : "Create your account"}
+  </h1>
+
+  {(!isLogin ||
+    roleParam === "interviewer" ||
+    roleParam === "candidate") && (
+    <p className="mt-1 text-sm text-indigo-600">
+      Continuing as {
+        (isLogin ? roleParam : form.role) === "interviewer"
+          ? "an interviewer"
+          : "a candidate"
+      }
+    </p>
+  )}
+</div>
+
+
 
           {!isLogin && (
             <>
