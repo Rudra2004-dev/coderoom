@@ -1,8 +1,17 @@
+
 const isDev = import.meta.env.DEV;
-const BASE = isDev ? "http://localhost:4000" : "/api";
-export const WS_BASE = isDev
-  ? "ws://localhost:4000/yjs"
-  : `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/yjs`;
+
+const BASE = (
+  import.meta.env.VITE_API_BASE ||
+  (isDev ? "http://localhost:4000" : "")
+).replace(/\/+$/, "");
+
+if (!BASE) {
+  throw new Error("VITE_API_BASE is not configured");
+}
+
+export const WS_BASE =
+  BASE.replace(/^http/, "ws") + "/yjs";
 
 export async function api(path: string, options: RequestInit = {}) {
   const token = localStorage.getItem("token");
