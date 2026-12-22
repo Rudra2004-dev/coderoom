@@ -9,6 +9,13 @@ import OutputPanel from "../components/OutputPanel";
 import type { SharedOutput, GradeOutput } from "../components/OutputPanel";
 import { useRoomDoc } from "../hooks/useRoomDoc";
 
+const RUN_POLL_TIMEOUT_MS = 5 * 60 * 1000;
+const RUN_POLL_INTERVAL_MS = 1000;
+const RUN_BUSY_TTL_MS = RUN_POLL_TIMEOUT_MS + 30_000;
+const GRADING_POLL_TIMEOUT_MS = 20 * 60 * 1000;
+const GRADING_POLL_INTERVAL_MS = 2000;
+const GRADING_BUSY_TTL_MS = GRADING_POLL_TIMEOUT_MS + 30_000;
+
 interface RoomData {
   slug: string;
   status: string;
@@ -139,47 +146,74 @@ export default function Room() {
 
   function setBusyFlag(what: "running" | "grading") {
     const me = getUser();
-    doc?.getMap<string>("run").set("running", JSON.stringify({ name: me?.name ?? "someone", at: Date.now(), what }));
+    const busyFlag = JSON.stringify({ name: me?.name ?? "someone", at: Date.now(), what });
+    doc?.getMap<string>("run").set("running", busyFlag);
+    return busyFlag;
   }
 
+  // Run arbitrary code through the existing execution queue.
   async function handleRun(code: string, language: Language) {
+    if (running) return;
     const runMap = doc?.getMap<string>("run");
     setRunning(true);
-    setBusyFlag("running");
+    const busyFlag = setBusyFlag("running");
     try {
       const { jobId } = await api(`/rooms/${slug}/run`, {
         method: "POST",
         body: JSON.stringify({ language, code, stdin }),
       });
-      for (let i = 0; i < 60; i++) {
-        await new Promise((r) => setTimeout(r, 500));
+      const deadline = Date.now() + RUN_POLL_TIMEOUT_MS;
+      while (Date.now() < deadline) {
+        await new Promise<void>((resolve) => setTimeout(resolve, RUN_POLL_INTERVAL_MS));
         const job = await api(`/jobs/${jobId}`);
         if (job.state === "completed") return publish(formatResult(job.result));
-        if (job.state === "failed") return publish({ kind: "run", text: job.error, isError: true });
+        if (job.state === "failed")
+          return publish({ kind: "run", text: job.error ?? "Code execution failed.", isError: true });
       }
-      publish({ kind: "run", text: "No response from the worker. Is it running?", isError: true });
+      publish({
+        kind: "run",
+        text: "Execution is taking longer than expected. The job may still be processing.",
+        isError: true,
+      });
     } catch (err) {
       publish({ kind: "run", text: (err as Error).message, isError: true });
     } finally {
-      runMap?.delete("running");
+      if (runMap && runMap.get("running") === busyFlag) runMap.delete("running");
       setRunning(false);
     }
   }
 
+  // Queue grading, then poll the authorized grading status endpoint.
   async function handleSubmit(code: string, language: Language) {
+    if (running) return;
     const runMap = doc?.getMap<string>("run");
     setRunning(true);
-    setBusyFlag("grading");
+    const busyFlag = setBusyFlag("grading");
     try {
-      const result: Omit<GradeOutput, "kind"> = await api(`/rooms/${slug}/submit`, {
+      const { jobId } = await api(`/rooms/${slug}/submit`, {
         method: "POST",
         body: JSON.stringify({ language, code }),
       });
-      publish({ kind: "grade", ...result });
+      const deadline = Date.now() + GRADING_POLL_TIMEOUT_MS;
+      while (Date.now() < deadline) {
+        await new Promise<void>((resolve) => setTimeout(resolve, GRADING_POLL_INTERVAL_MS));
+        const job = await api(`/rooms/${slug}/submit/${jobId}`);
+        if (job.state === "completed") {
+          const result: Omit<GradeOutput, "kind"> = job.result;
+          return publish({ kind: "grade", ...result });
+        }
+        if (job.state === "failed")
+          return publish({ kind: "run", text: job.error ?? "Grading failed.", isError: true });
+      }
+      publish({
+        kind: "run",
+        text: "Grading is taking longer than expected. Your submission may still be processing.",
+        isError: true,
+      });
     } catch (err) {
       publish({ kind: "run", text: (err as Error).message, isError: true });
     } finally {
-      runMap?.delete("running");
+      if (runMap && runMap.get("running") === busyFlag) runMap.delete("running");
       setRunning(false);
     }
   }
@@ -227,7 +261,7 @@ export default function Room() {
   }
 
   // A busy flag expires, in case the person who set it closed their tab. Grading gets longer.
-  const ttl = runInfo?.what === "grading" ? 120_000 : 40_000;
+  const ttl = runInfo?.what === "grading" ? GRADING_BUSY_TTL_MS : RUN_BUSY_TTL_MS;
   const runningLabel =
     runInfo && (now || runInfo.at) - runInfo.at < ttl
       ? `${runInfo.name} is ${runInfo.what === "grading" ? "grading" : "running"}...`

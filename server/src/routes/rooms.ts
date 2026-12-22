@@ -3,10 +3,10 @@ import crypto from "crypto";
 import { prisma } from "../prisma";
 import { requireAuth, requireRole, AuthedRequest } from "../middleware/auth";
 import { z } from "zod";
-import { runQueue } from "../queue";
+import { runQueue, gradingQueue } from "../queue";
 import rateLimit from "express-rate-limit";
-import { Prisma } from "@prisma/client";
-import { gradeSubmission } from "../grading";
+import type { GradeResult } from "../grading";
+import { startGradingWorker } from "../grading-worker";
 import { generateScorecard, ScorecardError, toDto } from "../scorecard";
 import { readRoomSnapshot, closeRoomSockets } from "../yjs";
 
@@ -86,6 +86,9 @@ router.post("/:slug/run", runLimiter, async (req: AuthedRequest, res) => {
 
   if (room.status === "ended") return res.status(409).json({ error: "This interview has ended" });
 
+  if ((await runQueue.getWorkers()).length === 0)
+    return res.status(503).json({ error: "No execution worker is available right now. Please try again shortly." });
+
   if ((await runQueue.getWaitingCount()) >= 50)
     return res.status(503).json({ error: "Server is busy. Try again in a few seconds." });
 
@@ -160,59 +163,111 @@ const submitLimiter = rateLimit({
   message: { error: "Too many submissions. Wait a minute and try again." },
 });
 
-// Rooms currently being graded, so a double click can't launch two gradings
-const grading = new Set<string>();
-
+// Queue grading without blocking the HTTP request.
 router.post("/:slug/submit", submitLimiter, async (req: AuthedRequest, res) => {
-  const parsed = submitSchema.safeParse(req.body);
-  if (!parsed.success) {
-    const first = parsed.error.issues[0];
-    return res.status(400).json({ error: `${first.path.join(".")}: ${first.message}` });
+  try {
+    const parsed = submitSchema.safeParse(req.body);
+    if (!parsed.success) {
+      const first = parsed.error.issues[0];
+      return res.status(400).json({ error: `${first.path.join(".")}: ${first.message}` });
+    }
+
+    const room = await prisma.room.findUnique({ where: { slug: String(req.params.slug) } });
+    if (!room || (room.interviewerId !== req.user!.id && room.candidateId !== req.user!.id))
+      return res.status(403).json({ error: "Not a member of this room" });
+    if (room.status === "ended")
+      return res.status(409).json({ error: "This interview has ended" });
+    if (!room.questionId)
+      return res.status(409).json({ error: "No question has been selected yet" });
+
+    const tests = await prisma.testCase.findMany({
+      where: { questionId: room.questionId },
+      orderBy: { order: "asc" },
+    });
+    if (tests.length === 0)
+      return res.status(409).json({ error: "This question has no test cases" });
+
+    if ((await runQueue.getWorkers()).length === 0 || (await gradingQueue.getWorkers()).length === 0)
+      return res.status(503).json({ error: "No grader is available right now. Please try again shortly." });
+    if ((await runQueue.getWaitingCount()) + tests.length > 50)
+      return res.status(503).json({ error: "Server is busy. Try again in a few seconds." });
+    if ((await gradingQueue.getWaitingCount()) >= 5)
+      return res.status(503).json({ error: "Grading queue is busy. Try again later." });
+
+    const jobId = crypto.randomUUID();
+    const job = await gradingQueue.add(
+      "grade",
+      {
+        roomId: room.id,
+        roomSlug: room.slug,
+        userId: req.user!.id,
+        language: parsed.data.language,
+        code: parsed.data.code,
+        tests: tests.map((test) => ({
+          input: test.input,
+          expectedOutput: test.expectedOutput,
+          isHidden: test.isHidden,
+        })),
+      },
+      {
+        jobId,
+        deduplication: { id: room.id },
+      }
+    );
+
+    // Simple-mode deduplication keeps at most one unfinished grading per room.
+    if (job.id !== jobId || !(await gradingQueue.getJob(jobId)))
+      return res.status(409).json({ error: "A submission is already being graded" });
+
+    return res.status(202).json({ jobId, state: "waiting" });
+  } catch (err) {
+    console.error("Unable to queue grading:", err);
+    return res.status(503).json({ error: "Unable to queue submission. Try again." });
   }
-
-  const room = await prisma.room.findUnique({ where: { slug: String(req.params.slug) } });
-  if (!room || (room.interviewerId !== req.user!.id && room.candidateId !== req.user!.id))
-    return res.status(403).json({ error: "Not a member of this room" });
-  if (room.status === "ended") return res.status(409).json({ error: "This interview has ended" });
-  if (!room.questionId) return res.status(409).json({ error: "No question has been selected yet" });
-  if (grading.has(room.id)) return res.status(409).json({ error: "A submission is already being graded" });
-  grading.add(room.id); // claim before any await
-
-try {
-  const tests = await prisma.testCase.findMany({
-    where: { questionId: room.questionId },
-    orderBy: { order: "asc" },
-  });
-  if (tests.length === 0) return res.status(409).json({ error: "This question has no test cases" });
-  if ((await runQueue.getWorkers()).length === 0)
-    return res.status(503).json({ error: "No grader is available right now. Please try again shortly." });
-  if ((await runQueue.getWaitingCount()) + tests.length > 50)
-    return res.status(503).json({ error: "Server is busy. Try again in a few seconds." });
-
-  const result = await gradeSubmission(
-    { language: parsed.data.language, code: parsed.data.code, userId: req.user!.id, roomSlug: room.slug },
-    tests
-  );
-  const saved = await prisma.submission.create({
-    data: {
-      roomId: room.id,
-      userId: req.user!.id,
-      language: parsed.data.language,
-      code: parsed.data.code,
-      results: result as unknown as Prisma.InputJsonValue,
-      passedCount: result.passedCount,
-      totalCount: result.totalCount,
-    },
-  });
-  res.json({ submissionId: saved.id, ...result });
-} catch (err) {
-  console.error("grading failed:", err);
-  res.status(503).json({ error: "Grading failed. Please try again." });
-} finally {
-  grading.delete(room.id);
-}
 });
 
+// Only the submitting user can poll their grading job in their own room.
+// Completed results come from the persisted, sanitized submission record.
+router.get("/:slug/submit/:jobId", async (req: AuthedRequest, res) => {
+  try {
+    const room = await prisma.room.findUnique({ where: { slug: String(req.params.slug) } });
+    if (!room || (room.interviewerId !== req.user!.id && room.candidateId !== req.user!.id))
+      return res.status(404).json({ error: "Submission not found" });
+
+    const jobId = String(req.params.jobId);
+    if (!z.string().uuid().safeParse(jobId).success)
+      return res.status(404).json({ error: "Submission not found" });
+
+    const job = await gradingQueue.getJob(jobId);
+    if (job && (job.data.userId !== req.user!.id || job.data.roomId !== room.id))
+      return res.status(404).json({ error: "Submission not found" });
+
+    const state = job ? await job.getState() : null;
+    if (!job || state === "completed" || state === "unknown") {
+      const saved = await prisma.submission.findUnique({ where: { id: jobId } });
+      if (!saved || saved.userId !== req.user!.id || saved.roomId !== room.id)
+        return res.status(404).json({ error: "Submission not found" });
+      return res.json({
+        state: "completed",
+        progress: 100,
+        result: {
+          ...(saved.results as unknown as GradeResult),
+          submissionId: saved.id,
+        },
+      });
+    }
+
+    if (state === "failed")
+      return res.json({ state: "failed", error: "Grading failed. Please try again." });
+
+    return res.json({
+      state,
+      progress: typeof job.progress === "number" ? job.progress : 0,
+    });
+  } catch {
+    return res.status(503).json({ error: "Unable to retrieve grading status" });
+  }
+});
 
 const endSchema = z.object({
   finalCode: z.string().max(50_000),
@@ -374,5 +429,9 @@ router.get("/:slug/report", requireRole("interviewer"), async (req: AuthedReques
     scorecard: room.scorecard ? toDto(room.scorecard) : null,
   });
 });
+
+export function startRoomGradingWorker() {
+  return startGradingWorker(prisma);
+}
 
 export default router;

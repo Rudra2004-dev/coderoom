@@ -1,191 +1,266 @@
-import { spawn } from "child_process";
-import { mkdtemp, writeFile, rm, chmod } from "fs/promises";
-import { tmpdir } from "os";
-import path from "path";
-import crypto from "crypto";
+import { Sandbox } from "railway";
+import { readFile } from "node:fs/promises";
+import path from "node:path";
 
-export type Language = "python" | "cpp" | "java";
+import type {
+  JobData,
+  RunResult,
+  Language,
+} from "./sandbox-local";
 
-export interface JobData {
-  language: Language;
-  code: string;
-  stdin: string;
-  userId: string;
-  roomSlug: string;
-}
+export type {
+  JobData,
+  RunResult,
+  Language,
+} from "./sandbox-local";
 
-export interface RunResult {
-  stdout: string;
-  stderr: string;
-  exitCode: number | null;
-  timedOut: boolean;
-  compileTimedOut: boolean;
-  truncated: boolean;
-  compileError: boolean;
-  memoryExceeded: boolean;
-  timeMs: number;
-}
+const REMOTE_DIR = "/tmp/coderoom-runner";
 
-const MAX_OUTPUT = 64 * 1024;
-const MEMORY_HINT = /OutOfMemoryError|MemoryError|bad_alloc/;
+const SETUP_TIMEOUT = 180;
+const EXECUTION_TIMEOUT = 60;
+const MAX_INPUT_BYTES = 128 * 1024;
 
-interface LangConfig {
-  image: string;
-  file: string;
-  compile?: string; // optional first step
-  run: string;
-  memory: string;
-  pids: string;
-  cpus: string;
-  tmpfs: string;
-  compileMs: number;
-  runMs: number;
-}
+// Run a trusted sandbox preparation command
+async function runSetupCommand(
+  sandbox: Sandbox,
+  command: string,
+  stage: string
+): Promise<void> {
+  const result = await sandbox.exec(command, {
+    timeoutSec: SETUP_TIMEOUT,
+    maxOutputBytes: 64 * 1024,
+  });
 
-const LANGS: Record<Language, LangConfig> = {
-  python: {
-    image: "python:3.12-alpine",
-    file: "main.py",
-    run: "python /app/main.py",
-    memory: "128m", pids: "64", cpus: "0.5",
-    tmpfs: "/tmp:rw,noexec,nosuid,size=16m",
-    compileMs: 0, runMs: 7000,
-  },
-  cpp: {
-    image: "coderoom-cpp",
-    file: "main.cpp",
-    compile: "g++ -O2 -std=c++17 /app/main.cpp -o /tmp/main",
-    run: "/tmp/main",
-    memory: "512m", pids: "128", cpus: "1",
-    tmpfs: "/tmp:rw,exec,nosuid,size=64m", // the binary must be executable
-    compileMs: 15000, runMs: 5000,
-  },
-  java: {
-    image: "eclipse-temurin:21-jdk-alpine",
-    file: "Main.java",
-    compile: "javac -J-Xmx256m -J-XX:-UsePerfData -d /tmp/out /app/Main.java",
-    run: "java -Xmx256m -Xss512k -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -XX:-UsePerfData -cp /tmp/out Main",
-    memory: "512m", pids: "256", cpus: "1", // the JVM uses many threads
-    tmpfs: "/tmp:rw,noexec,nosuid,size=64m", // class files are read, never executed natively
-    compileMs: 20000, runMs: 7000,
-  },
-};
+  if (result.timedOut) {
+    throw new Error(`${stage} timed out`);
+  }
 
-export async function runInSandbox(data: JobData): Promise<RunResult> {
-  const cfg = LANGS[data.language];
-  if (!cfg) throw new Error("Unsupported language");
-
-  const dir = await mkdtemp(path.join(tmpdir(), "coderoom-"));
-  try {
-    await chmod(dir, 0o755);
-    await writeFile(path.join(dir, cfg.file), data.code, { mode: 0o644 });
-    return await execContainer(dir, cfg, data.stdin);
-  } finally {
-    await rm(dir, { recursive: true, force: true });
+  if (result.exitCode !== 0) {
+    throw new Error(
+      `${stage} failed with exit code ${result.exitCode}`
+    );
   }
 }
 
-function execContainer(dir: string, cfg: LangConfig, stdin: string): Promise<RunResult> {
-  const name = `cr-${crypto.randomBytes(6).toString("hex")}`;
-  const token = crypto.randomBytes(8).toString("hex");
-  const CE = `${token}_CE`;   // compile failed
-  const RUN = `${token}_RUN`; // compile finished, program starting
+// Prepare the Docker image before execution
+async function prepareImage(
+  sandbox: Sandbox,
+  language: Language
+): Promise<void> {
+  switch (language) {
+    case "python":
+      await runSetupCommand(
+        sandbox,
+        "docker pull python:3.12-alpine",
+        "Python image preparation"
+      );
+      break;
 
-  const steps: string[] = [];
-  if (cfg.compile) steps.push(`${cfg.compile} || { echo ${CE} >&2; exit 97; }`);
-  steps.push(`echo ${RUN} >&2`);
-  steps.push(`exec ${cfg.run}`);
-  const script = steps.join("; ");
+    case "cpp":
+      await sandbox.files.write(
+        `${REMOTE_DIR}/Dockerfile.cpp`,
+        [
+          "FROM alpine:3.22",
+          "RUN apk add --no-cache g++",
+          "",
+        ].join("\n")
+      );
 
-  const args = [
-    "run", "--rm", "-i", "--name", name, "--hostname", "sandbox",
-    "--network", "none",
-    "--memory", cfg.memory, "--memory-swap", cfg.memory,
-    "--cpus", cfg.cpus,
-    "--pids-limit", cfg.pids,
-    "--ulimit", "nofile=256:256",
-    "--ulimit", "core=0",
-    "--read-only",
-    "--tmpfs", cfg.tmpfs,
-    "--cap-drop", "ALL",
-    "--security-opt", "no-new-privileges",
-    "--user", "65534:65534",
-    "-e", "PYTHONDONTWRITEBYTECODE=1",
-    "--mount", `type=bind,source=${dir},target=/app,readonly`,
-    cfg.image,
-    "sh", "-c", script,
-  ];
+      await runSetupCommand(
+        sandbox,
+        `docker build -t coderoom-cpp - < ${REMOTE_DIR}/Dockerfile.cpp`,
+        "C++ image preparation"
+      );
+      break;
 
-  return new Promise((resolve) => {
-    const start = Date.now();
-    let stdout = "";
-    let stderr = "";
-    let truncated = false;
-    let timedOut = false;
-    let runStarted = !cfg.compile; // Python has no compile phase
-    let timer: NodeJS.Timeout | undefined;
+    case "java":
+      await runSetupCommand(
+        sandbox,
+        "docker pull eclipse-temurin:21-jdk-alpine",
+        "Java image preparation"
+      );
+      break;
 
-    // shell is NOT used on the host: args go straight to docker
-    const child = spawn("docker", args);
+    default:
+      throw new Error("Unsupported language");
+  }
+}
 
-    const killContainer = () => {
-      spawn("docker", ["kill", name]).on("error", () => {});
-    };
+// Validate the result returned by the remote runner
+function isRunResult(value: unknown): value is RunResult {
+  if (typeof value !== "object" || value === null) {
+    return false;
+  }
 
-    // The host-side timer is the real timeout, independent of anything in the container
-    const arm = (ms: number) => {
-      clearTimeout(timer);
-      timer = setTimeout(() => {
-        timedOut = true;
-        killContainer();
-      }, ms);
-    };
-    arm(cfg.compile ? cfg.compileMs : cfg.runMs);
+  const result = value as Record<string, unknown>;
 
-    const append = (current: string, chunk: Buffer) => {
-      const text = chunk.toString("utf8");
-      const room = MAX_OUTPUT - current.length;
-      if (text.length > room) {
-        truncated = true;
-        killContainer(); // an output flood is abuse; stop it
-        return current + text.slice(0, Math.max(room, 0));
-      }
-      return current + text;
-    };
+  return (
+    typeof result.stdout === "string" &&
+    typeof result.stderr === "string" &&
+    (
+      result.exitCode === null ||
+      (
+        typeof result.exitCode === "number" &&
+        Number.isInteger(result.exitCode)
+      )
+    ) &&
+    typeof result.timedOut === "boolean" &&
+    typeof result.compileTimedOut === "boolean" &&
+    typeof result.truncated === "boolean" &&
+    typeof result.compileError === "boolean" &&
+    typeof result.memoryExceeded === "boolean" &&
+    typeof result.timeMs === "number" &&
+    Number.isFinite(result.timeMs) &&
+    result.timeMs >= 0
+  );
+}
 
-    child.stdout.on("data", (d: Buffer) => {
-      if (!truncated) stdout = append(stdout, d);
-    });
-    child.stderr.on("data", (d: Buffer) => {
-      if (truncated) return;
-      stderr = append(stderr, d);
-      if (!runStarted && stderr.includes(RUN)) {
-        runStarted = true;
-        arm(cfg.runMs); // compile finished: start a fresh timer for the run
-      }
-    });
-    child.stdin.on("error", () => {}); // container may exit before reading stdin
-    child.stdin.end(stdin);
+export async function runInSandbox(
+  data: JobData
+): Promise<RunResult> {
+  // Validate configuration
+  if (!process.env.RAILWAY_TOKEN) {
+    throw new Error("RAILWAY_TOKEN is not configured");
+  }
 
-    const finish = (exitCode: number | null, spawnError?: string) => {
-      clearTimeout(timer);
-      const compileError = exitCode === 97 && stderr.includes(CE);
-      const cleanErr = stderr.replaceAll(`${CE}\n`, "").replaceAll(`${RUN}\n`, "");
-      resolve({
-        stdout,
-        stderr: spawnError ?? cleanErr,
-        exitCode,
-        timedOut,
-        compileTimedOut: timedOut && !runStarted,
-        truncated,
-        compileError,
-        memoryExceeded:
-          !timedOut && !truncated && (exitCode === 137 || MEMORY_HINT.test(stderr)),
-        timeMs: Date.now() - start,
-      });
-    };
+  // Validate the execution request
+  if (
+    !["python", "cpp", "java"].includes(data.language)
+  ) {
+    throw new Error("Unsupported language");
+  }
 
-    child.on("error", (err) => finish(null, `Could not start Docker: ${err.message}`));
-    child.on("close", (code) => finish(code));
+  if (
+    typeof data.code !== "string" ||
+    typeof data.stdin !== "string"
+  ) {
+    throw new Error("Invalid execution input");
+  }
+
+  if (
+    Buffer.byteLength(data.code, "utf8") > MAX_INPUT_BYTES ||
+    Buffer.byteLength(data.stdin, "utf8") > MAX_INPUT_BYTES
+  ) {
+    throw new Error("Execution input exceeds size limit");
+  }
+
+  // Read compiled runner files before creating a sandbox
+  const distDir = path.resolve(__dirname, "../dist");
+
+  const [entryCode, localEngine] = await Promise.all([
+    readFile(
+      path.join(distDir, "sandbox-entry.js"),
+      "utf8"
+    ),
+    readFile(
+      path.join(distDir, "sandbox-local.js"),
+      "utf8"
+    ),
+  ]);
+
+  console.log(`[sandbox] Creating ${data.language} sandbox`);
+
+  const sandbox = await Sandbox.create({
+    networkIsolation: "ISOLATED",
   });
+
+  console.log(`[sandbox ${sandbox.id}] Created`);
+
+  try {
+    if (sandbox.networkIsolation !== "ISOLATED") {
+      throw new Error("Sandbox isolation is not configured");
+    }
+
+    // Create the trusted runner directory
+    await runSetupCommand(
+      sandbox,
+      `mkdir -p ${REMOTE_DIR} && chmod 700 ${REMOTE_DIR}`,
+      "Runner directory preparation"
+    );
+
+    // Prepare Docker image before candidate execution
+    await prepareImage(sandbox, data.language);
+
+    // Upload the trusted execution engine
+    await sandbox.files.write(
+      `${REMOTE_DIR}/sandbox-entry.js`,
+      entryCode
+    );
+
+    await sandbox.files.write(
+      `${REMOTE_DIR}/sandbox-local.js`,
+      localEngine
+    );
+
+    // Explicitly identify CommonJS modules
+    await sandbox.files.write(
+      `${REMOTE_DIR}/package.json`,
+      JSON.stringify({
+        type: "commonjs",
+      })
+    );
+
+    // Transfer candidate code as data, not shell commands
+    await sandbox.files.write(
+      `${REMOTE_DIR}/job.json`,
+      JSON.stringify({
+        language: data.language,
+        code: data.code,
+        stdin: data.stdin,
+      }),
+      { mode: 0o600 }
+    );
+
+    console.log(`[sandbox ${sandbox.id}] Executing code`);
+
+    // Execute the trusted runner
+    const execution = await sandbox.exec(
+      `node ${REMOTE_DIR}/sandbox-entry.js`,
+      {
+        timeoutSec: EXECUTION_TIMEOUT,
+        maxOutputBytes: 1024 * 1024,
+      }
+    );
+
+    if (execution.timedOut) {
+      throw new Error("Remote execution timed out");
+    }
+
+    if (execution.exitCode !== 0) {
+      throw new Error(
+        `Sandbox runner failed with exit code ${execution.exitCode}`
+      );
+    }
+
+    if (execution.truncated) {
+      throw new Error("Sandbox runner response was truncated");
+    }
+
+    const result: unknown = JSON.parse(
+      execution.stdout.trim()
+    );
+
+    if (!isRunResult(result)) {
+      throw new Error("Invalid sandbox execution result");
+    }
+
+    console.log(
+      `[sandbox ${sandbox.id}] Execution completed`
+    );
+
+    return result;
+  } finally {
+    // Request cleanup even when execution fails
+    console.log(`[sandbox ${sandbox.id}] Destroying`);
+
+    try {
+      await sandbox.destroy();
+
+      console.log(`[sandbox ${sandbox.id}] Destroyed`);
+    } catch {
+      console.error(
+        `[sandbox ${sandbox.id}] Cleanup failed. Check Railway dashboard.`
+      );
+    }
+  }
 }

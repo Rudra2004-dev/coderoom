@@ -6,7 +6,8 @@ import cors from "cors";
 import helmet from "helmet";
 import rateLimit from "express-rate-limit";
 import authRoutes from "./routes/auth";
-import roomRoutes from "./routes/rooms";
+import roomRoutes, { startRoomGradingWorker } from "./routes/rooms";
+import { gradingQueue, runQueue, queueEvents } from "./queue";
 import jobRoutes from "./routes/jobs";
 import questionRoutes from "./routes/questions";
 import { attachYjs } from "./yjs";
@@ -53,4 +54,38 @@ process.on("unhandledRejection", (reason) => console.error("unhandled rejection:
 
 const server = http.createServer(app);
 attachYjs(server);
+
+// Run the coordinator on its own BullMQ queue, not the code-runs worker slot.
+const gradingWorker = startRoomGradingWorker();
 server.listen(env.PORT, () => console.log("API + Yjs running on port", env.PORT));
+
+let shuttingDown = false;
+async function shutdown() {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log("Server shutting down...");
+
+  // Best-effort shutdown. Interrupted jobs must be recoverable by BullMQ.
+  const forcedExit = setTimeout(() => {
+    console.error("Shutdown deadline exceeded");
+    process.exit(1);
+  }, 10_000);
+  forcedExit.unref();
+
+  server.close();
+  try {
+    await gradingWorker.close();
+    await Promise.allSettled([
+      gradingQueue.close(),
+      runQueue.close(),
+      queueEvents.close(),
+    ]);
+    clearTimeout(forcedExit);
+    process.exit(0);
+  } catch {
+    process.exit(1);
+  }
+}
+
+process.once("SIGINT", () => { void shutdown(); });
+process.once("SIGTERM", () => { void shutdown(); });

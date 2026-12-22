@@ -1,20 +1,32 @@
 import { Worker } from "bullmq";
-import { execFile } from "child_process";
 import { runInSandbox } from "./sandbox";
 import type { JobData, RunResult } from "./sandbox";
 
 // On startup, remove sandbox containers left behind by an earlier crash
-function reapOrphans() {
-  execFile("docker", ["ps", "-aq", "--filter", "name=^cr-"], (err, out) => {
-    if (err) return console.error("reaper: could not list containers");
-    const ids = out.split(/\s+/).filter(Boolean);
-    if (ids.length)
-      execFile("docker", ["rm", "-f", ...ids], () => console.log(`reaped ${ids.length} orphan container(s)`));
-  });
-}
-reapOrphans();
+
 
 const concurrency = Number(process.env.WORKER_CONCURRENCY) || 2;
+
+
+const redisUrl = process.env.REDIS_URL;
+
+if (!redisUrl && process.env.NODE_ENV === "production") {
+  throw new Error("REDIS_URL is not configured");
+}
+
+const url = new URL(
+  redisUrl || "redis://127.0.0.1:6379"
+);
+
+const connection = {
+  host: url.hostname,
+  port: Number(url.port || 6379),
+  username: decodeURIComponent(url.username) || undefined,
+  password: decodeURIComponent(url.password) || undefined,
+  family: 0,
+  maxRetriesPerRequest: null,
+};
+
 
 const worker = new Worker<JobData, RunResult>(
   "code-runs",
@@ -24,7 +36,7 @@ const worker = new Worker<JobData, RunResult>(
     console.log(`[job ${job.id}] exit=${result.exitCode} timedOut=${result.timedOut} ${result.timeMs}ms`);
     return result;
   },
-  { connection: { host: "127.0.0.1", port: 6379 }, concurrency }
+  { connection, concurrency }
 );
 
 worker.on("failed", (job, err) => console.error(`[job ${job?.id}] failed:`, err.message));
