@@ -1,4 +1,7 @@
-import { runQueue, queueEvents } from "./queue";
+import {
+  runQueue,
+  queueEvents,
+} from "./queue";
 
 const JOB_TIMEOUT_MS = 5 * 60 * 1000;
 const GRADING_TIMEOUT_MS = 15 * 60 * 1000;
@@ -57,7 +60,9 @@ interface SubmissionData {
 }
 
 const clip = (s: string, max: number) =>
-  s.length > max ? s.slice(0, max) + "…" : s;
+  s.length > max
+    ? s.slice(0, max) + "…"
+    : s;
 
 export const normalize = (s: string) =>
   s
@@ -69,7 +74,7 @@ export const normalize = (s: string) =>
 
 function verdictOf(
   result: SandboxResult,
-  expected: string
+  expected: string,
 ): Verdict {
   if (
     result.compileError ||
@@ -94,8 +99,7 @@ function verdictOf(
     return "runtime_error";
   }
 
-  return normalize(result.stdout) ===
-    normalize(expected)
+  return normalize(result.stdout) === normalize(expected)
     ? "passed"
     : "wrong_answer";
 }
@@ -104,7 +108,7 @@ function outcome(
   index: number,
   test: TestInput,
   result: SandboxResult | null,
-  verdict: Verdict
+  verdict: Verdict,
 ): TestOutcome {
   const base = {
     index,
@@ -113,7 +117,7 @@ function outcome(
     timeMs: result?.timeMs ?? 0,
   };
 
-  // Never expose hidden test case contents
+  // Never expose hidden test case contents.
   if (test.isHidden) {
     return base;
   }
@@ -133,105 +137,103 @@ export async function gradeSubmission(
   gradingJobId?: string,
   onProgress?: (
     completed: number,
-    total: number
-  ) => Promise<void>
+    total: number,
+  ) => Promise<void>,
 ): Promise<GradeResult> {
   if (tests.length === 0) {
     throw new Error("No test cases available");
+  }
+
+  if (tests.length > 100) {
+    throw new Error("Maximum 100 test cases are allowed");
   }
 
   await queueEvents.waitUntilReady();
 
   const deadline = Date.now() + GRADING_TIMEOUT_MS;
 
-  const run = async (
-    test: TestInput,
-    index: number
-  ): Promise<SandboxResult> => {
-    if (Date.now() >= deadline) {
+  // One queue job for the entire submission.
+  const job = await runQueue.add(
+    "grade-batch",
+    {
+      ...base,
+      stdin: "",
+      inputs: tests.map((test) => test.input),
+      kind: "grade",
+    },
+    {
+      ...(gradingJobId
+        ? { jobId: `grade-${gradingJobId}-batch` }
+        : {}),
+      removeOnComplete: {
+        age: 3600,
+        count: 1000,
+      },
+      removeOnFail: {
+        age: 3600,
+        count: 1000,
+      },
+    },
+  );
+
+  let results: (SandboxResult | null)[] =
+    tests.map(() => null);
+
+  try {
+    const remaining = deadline - Date.now();
+
+    if (remaining <= 0) {
       throw new Error("Grading deadline exceeded");
     }
 
-    const job = await runQueue.add(
-      "run",
-      {
-        ...base,
-        stdin: test.input,
-        kind: "grade",
-      },
-      {
-        ...(gradingJobId
-          ? {
-              jobId: `grade-${gradingJobId}-${index}`,
-            }
-          : {}),
-        removeOnComplete: {
-          age: 3600,
-          count: 1000,
-        },
-        removeOnFail: {
-          age: 3600,
-          count: 1000,
-        },
-      }
-    );
+    const batch = await job.waitUntilFinished(
+      queueEvents,
+      Math.min(
+        JOB_TIMEOUT_MS + tests.length * 10_000,
+        remaining,
+      ),
+    ) as SandboxResult[];
 
-    try {
-      const remaining = deadline - Date.now();
-
-      if (remaining <= 0) {
-        throw new Error("Grading deadline exceeded");
-      }
-
-      return (await job.waitUntilFinished(
-        queueEvents,
-        Math.min(JOB_TIMEOUT_MS, remaining)
-      )) as SandboxResult;
-    } catch (err) {
-      // Remove the job if execution has not started
-      try {
-        const state = await job.getState();
-
-        if (
-          state === "waiting" ||
-          state === "delayed" ||
-          state === "prioritized"
-        ) {
-          await job.remove();
-        }
-      } catch {
-        console.warn(
-          `[grading] Could not remove job ${job.id}`
-        );
-      }
-
-      throw err;
+    for (
+      let i = 0;
+      i < Math.min(batch.length, tests.length);
+      i++
+    ) {
+      results[i] = batch[i];
+      await onProgress?.(i + 1, tests.length);
     }
-  };
+  } catch (err) {
+    try {
+      const state = await job.getState();
 
-  const results: (SandboxResult | null)[] =
-    tests.map(() => null);
-
-  // Execute the first test separately
-  const first = await run(tests[0], 0);
-
-  results[0] = first;
-
-  const compileFailed =
-    first.compileError || first.compileTimedOut;
-
-  await onProgress?.(1, tests.length);
-
-  // Avoid remaining executions when compilation fails
-  if (!compileFailed) {
-    for (let i = 1; i < tests.length; i++) {
-      results[i] = await run(tests[i], i);
-
-      await onProgress?.(
-        i + 1,
-        tests.length
+      if (
+        state === "waiting" ||
+        state === "delayed" ||
+        state === "prioritized"
+      ) {
+        await job.remove();
+      }
+    } catch {
+      console.warn(
+        `[grading] Could not remove batch job ${job.id}`,
       );
     }
+
+    throw err;
+  }
+
+  const first = results[0];
+
+  const compileFailed = Boolean(
+    first?.compileError ||
+    first?.compileTimedOut,
+  );
+
+  if (compileFailed) {
+    results = results.map(
+      (result, index) =>
+        index === 0 ? result : null,
+    );
   }
 
   const outcomes = tests.map((test, index) => {
@@ -244,25 +246,28 @@ export async function gradeSubmission(
       result
         ? verdictOf(
             result,
-            test.expectedOutput
+            test.expectedOutput,
           )
-        : "not_run"
+        : "not_run",
     );
   });
 
   return {
     passedCount: outcomes.filter(
-      (item) => item.verdict === "passed"
+      (item) => item.verdict === "passed",
     ).length,
 
     totalCount: tests.length,
 
     compileError: compileFailed
-      ? first.compileTimedOut
+      ? first?.compileTimedOut
         ? "Compilation timed out"
         : tests[0].isHidden
           ? "Compilation failed"
-          : clip(first.stderr, 4000)
+          : clip(
+              first?.stderr ?? "Compilation failed",
+              4000,
+            )
       : null,
 
     tests: outcomes,

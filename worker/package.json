@@ -4,20 +4,21 @@
   "description": "",
   "main": "index.js",
   "scripts": {
-  "test": "echo \"Error: no test specified\" && exit 1",
-  "dev": "tsx watch src/index.ts",
-  "build": "tsc",
-  "start": "node dist/index.js",
-  "typecheck": "tsc --noEmit",
-  "test:sandbox": "tsx tests/sandbox-test.ts",
-  "test:languages": "tsx tests/railway-languages.test.ts"
-},
+    "test": "echo \"Error: no test specified\" && exit 1",
+    "dev": "tsx watch src/index.ts",
+    "build": "tsc",
+    "start": "node dist/index.js",
+    "typecheck": "tsc --noEmit",
+    "test:sandbox": "tsx tests/sandbox-test.ts",
+    "test:languages": "tsx tests/railway-languages.test.ts"
+  },
   "keywords": [],
   "author": "",
   "license": "ISC",
   "type": "commonjs",
   "dependencies": {
     "bullmq": "^6.5.3",
+    "dotenv": "^18.0.10",
     "ioredis": "^6.0.0",
     "railway": "^3.22.0"
   },
